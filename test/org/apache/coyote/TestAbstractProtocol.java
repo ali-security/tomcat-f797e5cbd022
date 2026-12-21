@@ -1034,6 +1034,11 @@ public class TestAbstractProtocol {
         }
 
         @Override
+        protected void doClose() {
+            // NO-OP
+        }
+
+        @Override
         public boolean isClosed() {
             return closed;
         }
