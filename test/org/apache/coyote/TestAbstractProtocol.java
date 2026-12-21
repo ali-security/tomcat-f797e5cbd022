@@ -106,6 +106,17 @@ public class TestAbstractProtocol {
 
 
     /**
+     * Direct HTTP/2 connection ({@code upgradeToken == null}): the leftover
+     * input must be copied out of the HTTP/1.1 processor before that processor
+     * is released into the shared pool.
+     */
+    @Test
+    public void testLeftoverInputNotMixedUpOnDirectHttp2Upgrade() throws Exception {
+        doTestLeftoverInputNotMixedUp(false);
+    }
+
+
+    /**
      * HTTP upgrade token present ({@code upgradeToken != null}, e.g. an
      * {@code Upgrade: h2c} request or a Servlet API upgrade): the leftover input
      * must be copied out of the HTTP/1.1 processor before that processor is
@@ -429,6 +440,39 @@ public class TestAbstractProtocol {
         // is created: the factory is empty)
         Assert.assertEquals(SocketState.LONG, handler.process(wrapper, SocketEvent.OPEN_READ));
         Assert.assertEquals(2, processor.getProcessCount());
+    }
+
+
+    /**
+     * Direct HTTP/2 connection ({@code upgradeToken == null}) when h2c is not
+     * available: the HTTP/1.1 processor must be released to be re-used rather
+     * than being dropped.
+     */
+    @Test
+    public void testDirectHttp2WithoutH2cReleasesProcessor() throws Exception {
+        TesterProtocol protocol = new TesterProtocol(false);
+        protocol.setH2cAvailable(false);
+        AbstractProtocol.ConnectionHandler<NioChannel> handler =
+                new AbstractProtocol.ConnectionHandler<>(protocol);
+        TesterSocketWrapper wrapper = new TesterSocketWrapper(protocol.getTesterEndpoint());
+        TesterSocketWrapper otherWrapper = new TesterSocketWrapper(protocol.getTesterEndpoint());
+
+        TesterRecyclableProcessor processor = new TesterRecyclableProcessor(SocketState.UPGRADING);
+        processor.setResultForSubsequentCalls(SocketState.CLOSED);
+        Deque<Processor> processors = new ArrayDeque<>();
+        processors.add(processor);
+        protocol.setProcessorFactory(processors::remove);
+
+        Assert.assertEquals(SocketState.CLOSED, handler.process(wrapper, SocketEvent.OPEN_READ));
+
+        Assert.assertEquals("The HTTP/1.1 processor was not released", 1, processor.getRecycleCount());
+        Assert.assertFalse(isAssociated(handler, wrapper));
+
+        // The released processor is available to serve another connection (no
+        // new processor is created: the factory is empty)
+        Assert.assertEquals(SocketState.CLOSED, handler.process(otherWrapper, SocketEvent.OPEN_READ));
+        Assert.assertSame(otherWrapper, processor.getLastWrapper());
+        Assert.assertEquals(2, processor.getRecycleCount());
     }
 
 
@@ -788,6 +832,7 @@ public class TestAbstractProtocol {
         private SocketWrapperBase<NioChannel> otherWrapper;
         private boolean concurrentConnectionServed = false;
         private Supplier<Processor> processorFactory = null;
+        private boolean h2cAvailable = true;
 
         TesterProtocol(boolean useUpgradeToken) {
             this(useUpgradeToken, new NioEndpoint());
@@ -828,6 +873,14 @@ public class TestAbstractProtocol {
         }
 
         /**
+         * Controls whether the h2c upgrade protocol is available for a direct
+         * HTTP/2 connection ({@code upgradeToken == null}).
+         */
+        void setH2cAvailable(boolean h2cAvailable) {
+            this.h2cAvailable = h2cAvailable;
+        }
+
+        /**
          * Serves an unrelated connection through the connection handler. The
          * handler will take the just released HTTP/1.1 processor from the shared
          * pool of recycled processors and parse a request into its input buffer.
@@ -842,7 +895,7 @@ public class TestAbstractProtocol {
 
         @Override
         protected UpgradeProtocol getUpgradeProtocol(String name) {
-            if (useUpgradeToken || !"h2c".equals(name)) {
+            if (useUpgradeToken || !h2cAvailable || !"h2c".equals(name)) {
                 return null;
             }
             return new TesterUpgradeProtocol();
