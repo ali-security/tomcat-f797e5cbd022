@@ -20,6 +20,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 
+import javax.servlet.RequestDispatcher;
 import javax.servlet.ServletException;
 import javax.servlet.ServletRequestEvent;
 import javax.servlet.ServletRequestListener;
@@ -41,6 +42,47 @@ public class TestStandardHostValve extends TomcatBaseTest {
 
     @Test
     public void testErrorPageHandling() throws Exception {
+        startErrorPageHandling();
+
+        doTestErrorPageHandling(500, "", "/500");
+        doTestErrorPageHandling(501, "", "/default");
+    }
+
+
+    @Test
+    public void testErrorPageHandling400() throws Exception {
+        startErrorPageHandling();
+
+        doTestErrorPageHandling(400, "", "/400");
+    }
+
+
+    @Test
+    public void testErrorPageHandling400WithException() throws Exception {
+        startErrorPageHandling();
+
+        doTestErrorPageHandling(400, "java.lang.IllegalStateException", "/400");
+    }
+
+
+    /*
+     * An application that sets an error status and then throws gets a 500 and
+     * the 500 error page, as on 9.0.21 and upstream. Only a request body that
+     * could not be read keeps the 400/408 the connector reported.
+     */
+    @Test
+    public void testErrorStatusThenThrowGives500() throws Exception {
+        startErrorPageHandling();
+
+        ByteChunk bc = new ByteChunk();
+        int rc = getUrl("http://localhost:" + getPort() + "/statusThenThrow", bc, null);
+
+        Assert.assertEquals(500, rc);
+        Assert.assertEquals("/500", bc.toString());
+    }
+
+
+    private void startErrorPageHandling() throws Exception {
         // Set up a container
         Tomcat tomcat = getTomcatInstance();
 
@@ -51,9 +93,19 @@ public class TestStandardHostValve extends TomcatBaseTest {
         Tomcat.addServlet(ctx, "error", new ErrorServlet());
         ctx.addServletMappingDecoded("/error", "error");
 
+        // Add a page that sets an error status and then throws
+        Tomcat.addServlet(ctx, "statusThenThrow", new StatusThenThrowServlet());
+        ctx.addServletMappingDecoded("/statusThenThrow", "statusThenThrow");
+
         // Add the error handling page
         Tomcat.addServlet(ctx, "report", new ReportServlet());
         ctx.addServletMappingDecoded("/report/*", "report");
+
+        // Add the handling for 400 responses
+        ErrorPage errorPage400 = new ErrorPage();
+        errorPage400.setErrorCode(Response.SC_BAD_REQUEST);
+        errorPage400.setLocation("/report/400");
+        ctx.addErrorPage(errorPage400);
 
         // And the handling for 500 responses
         ErrorPage errorPage500 = new ErrorPage();
@@ -67,9 +119,6 @@ public class TestStandardHostValve extends TomcatBaseTest {
         ctx.addErrorPage(errorPageDefault);
 
         tomcat.start();
-
-        doTestErrorPageHandling(500, "/500");
-        doTestErrorPageHandling(501, "/default");
     }
 
 
@@ -130,17 +179,30 @@ public class TestStandardHostValve extends TomcatBaseTest {
         Assert.assertTrue(result.contains("Visit requestDestroyed"));
     }
 
-    private void doTestErrorPageHandling(int error, String report)
+    private void doTestErrorPageHandling(int error, String exception, String report)
             throws Exception {
 
         // Request a page that triggers an error
         ByteChunk bc = new ByteChunk();
-        int rc = getUrl("http://localhost:" + getPort() +
-                "/error?errorCode=" + error, bc, null);
+        int rc = getUrl("http://localhost:" + getPort() + "/error?errorCode=" + error + "&exception=" + exception,
+                bc, null);
 
         Assert.assertEquals(error, rc);
         Assert.assertEquals(report, bc.toString());
     }
+
+    private static class StatusThenThrowServlet extends HttpServlet {
+
+        private static final long serialVersionUID = 1L;
+
+        @Override
+        protected void doGet(HttpServletRequest req, HttpServletResponse resp)
+                throws ServletException, IOException {
+            resp.sendError(HttpServletResponse.SC_NOT_FOUND);
+            throw new ServletException("Application failure after setting a status");
+        }
+    }
+
 
     private static class ErrorServlet extends HttpServlet {
 
@@ -151,6 +213,18 @@ public class TestStandardHostValve extends TomcatBaseTest {
                 throws ServletException, IOException {
             int error = Integer.parseInt(req.getParameter("errorCode"));
             resp.sendError(error);
+
+            Throwable t = null;
+            String exception = req.getParameter("exception");
+            if (exception != null && exception.length() > 0) {
+                try {
+                    t = (Throwable) Class.forName(exception).getConstructor().newInstance();
+                } catch (ReflectiveOperationException e) {
+                    // Should never happen but in case it does...
+                    t = new IllegalArgumentException();
+                }
+                req.setAttribute(RequestDispatcher.ERROR_EXCEPTION, t);
+            }
         }
     }
 

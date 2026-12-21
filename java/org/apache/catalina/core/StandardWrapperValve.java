@@ -209,7 +209,7 @@ final class StandardWrapperValve
                         context.getName()), e);
             }
             throwable = e;
-            exception(request, response, e);
+            readFailure(request, response, e);
         } catch (IOException e) {
             container.getLogger().error(sm.getString(
                     "standardWrapper.serviceException", wrapper.getName(),
@@ -245,7 +245,11 @@ final class StandardWrapperValve
                         rootCause);
             }
             throwable = e;
-            exception(request, response, e);
+            if (rootCause instanceof ClientAbortException) {
+                readFailure(request, response, e);
+            } else {
+                exception(request, response, e);
+            }
         } catch (Throwable e) {
             ExceptionUtils.handleThrowable(e);
             container.getLogger().error(sm.getString(
@@ -319,6 +323,26 @@ final class StandardWrapperValve
         request.setAttribute(RequestDispatcher.ERROR_EXCEPTION, exception);
         response.setStatus(HttpServletResponse.SC_INTERNAL_SERVER_ERROR);
         response.setError();
+    }
+
+
+    /*
+     * Seal: when the request body could not be read, InputBuffer has already
+     * reported a 400 (or a 408 for a read timeout) and thrown a
+     * ClientAbortException. Keep that status rather than replace it with 500.
+     * Upstream reaches the same result through BadRequestException, which
+     * 9.0.21 does not have. Any other exception still gets a 500, as in 9.0.21
+     * and upstream, even if the application set an error status first.
+     */
+    private void readFailure(Request request, Response response,
+                             Throwable exception) {
+        if (response.isError() &&
+                response.getStatus() >= HttpServletResponse.SC_BAD_REQUEST) {
+            request.setAttribute(RequestDispatcher.ERROR_EXCEPTION, exception);
+            response.setError();
+        } else {
+            exception(request, response, exception);
+        }
     }
 
     public long getProcessingTime() {
